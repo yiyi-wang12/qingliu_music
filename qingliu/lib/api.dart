@@ -21,7 +21,38 @@ class LoginResult {
   final String username;
   final String server;
 
-  LoginResult({required this.token, required this.username, required this.server});
+  /// 服务器身份指纹：同一台服务器不管从内网还是公网访问都是同一个值。
+  /// 老版本服务端没有这个字段，会是空串。
+  final String serverId;
+
+  LoginResult({
+    required this.token,
+    required this.username,
+    required this.server,
+    this.serverId = '',
+  });
+}
+
+/// `/api/ping` 的探活结果。
+class ServerInfo {
+  final String id;
+  final String name;
+  final String version;
+  final int songs;
+
+  const ServerInfo({
+    this.id = '',
+    this.name = '',
+    this.version = '',
+    this.songs = 0,
+  });
+
+  factory ServerInfo.fromJson(Map<String, dynamic> data) => ServerInfo(
+        id: data['server_id']?.toString() ?? '',
+        name: data['server']?.toString() ?? '',
+        version: data['version']?.toString() ?? '',
+        songs: (data['songs'] as num?)?.toInt() ?? 0,
+      );
 }
 
 class LibrarySnapshot {
@@ -44,14 +75,51 @@ class BatchResult<T> {
   });
 }
 
+/// 主 / 副服务器双地址。
+///
+/// 副服务器和主服务器是**同一台机器**的另一个访问路径（比如主地址是
+/// 内网 `192.168.1.10:8080`，副地址是公网域名）。两个地址的 token 互通，
+/// 曲库 / 收藏 / 歌单 / 时长也是同一份，所以这里只在网络层做容灾：
+/// 主地址连不上就自动换副地址，之后所有请求都先走能通的那个。
 class MusicApi {
+  /// 主服务器（内网）。所有相对路径都挂在它名下。
   String baseUrl;
+
+  /// 副服务器（公网），可留空。留空就退化成单地址。
+  String backupUrl;
+
   String? token;
 
   /// 分块下载的块大小，登录后从服务端 setting.json 的 chunk_size 拉取。
   int chunkSize = 262144;
 
-  MusicApi(this.baseUrl, {this.token});
+  /// 当前正在用的地址下标：0 = 主，1 = 副。
+  int _active = 0;
+
+  MusicApi(this.baseUrl, {this.backupUrl = '', this.token});
+
+  /// 可用的地址列表，去重、去掉空值。
+  List<String> get bases {
+    final list = <String>[baseUrl];
+    if (backupUrl.isNotEmpty && backupUrl != baseUrl) list.add(backupUrl);
+    return list;
+  }
+
+  /// 当前可用的地址。播放 / 封面 / 歌词地址都跟着它走，
+  /// 主地址挂了以后不会继续往死地址上发请求。
+  String get base {
+    final list = bases;
+    if (_active < 0 || _active >= list.length) _active = 0;
+    return list[_active];
+  }
+
+  bool get usingBackup => base != baseUrl;
+
+  /// 指定下一次请求从哪个地址开始（探活拿到结果后先用能通的那个）。
+  void selectBase(String url) {
+    final index = bases.indexOf(url);
+    if (index >= 0) _active = index;
+  }
 
   static String normalize(String input) {
     var value = input.trim();
@@ -72,18 +140,45 @@ class MusicApi {
       };
 
   Uri _uri(String path, [Map<String, String>? query]) {
-    final url = Uri.parse('$baseUrl$path');
+    final url = Uri.parse('${base}$path');
     if (query == null || query.isEmpty) return url;
     return url.replace(queryParameters: {...url.queryParameters, ...query});
   }
 
+  /// 发请求。网络层失败（超时 / 连不上 / 证书错）就换另一个地址再试一次；
+  /// 业务错误（401 / 404 / 500）直接抛，换地址也一样。
   Future<Map<String, dynamic>> _send(
     String method,
     String path, {
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 12),
   }) async {
-    final uri = _uri(path);
+    final list = bases;
+    ApiException? last;
+    for (var attempt = 0; attempt < list.length; attempt++) {
+      final current = base;
+      try {
+        return await _request(current, method, path,
+            body: body, timeout: timeout);
+      } on ApiException catch (e) {
+        last = e;
+        final canFailover = e.status == 0 && list.length > 1;
+        if (!canFailover) rethrow;
+        // 换到另一个地址，后面的请求也从这里开始
+        _active = (_active + 1) % list.length;
+      }
+    }
+    throw last ?? ApiException('网络请求失败');
+  }
+
+  Future<Map<String, dynamic>> _request(
+    String root,
+    String method,
+    String path, {
+    Map<String, dynamic>? body,
+    required Duration timeout,
+  }) async {
+    final uri = Uri.parse('$root$path');
     http.Response response;
     try {
       switch (method) {
@@ -161,7 +256,29 @@ class MusicApi {
       token: newToken,
       username: data['username']?.toString() ?? username,
       server: data['server']?.toString() ?? '音乐服务器',
+      serverId: data['server_id']?.toString() ?? '',
     );
+  }
+
+  /// 探活当前地址（会按需切主 / 副），顺带拿到服务器身份。
+  Future<ServerInfo> ping({Duration timeout = const Duration(seconds: 5)}) async {
+    final data = await _send('GET', '/api/ping', timeout: timeout);
+    return ServerInfo.fromJson(data);
+  }
+
+  /// 探活**指定**地址，不做主副切换。
+  ///
+  /// 校验「主副是不是同一台」必须分别问两个地址，所以这里另起一个
+  /// 只有单地址的客户端，自动切换在这里反而会掩盖真实结果。
+  static Future<ServerInfo> probe(
+    String url, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final normalized = normalize(url);
+    if (normalized.isEmpty) throw ApiException('地址为空');
+    final client = MusicApi(normalized);
+    final data = await client._send('GET', '/api/ping', timeout: timeout);
+    return ServerInfo.fromJson(data);
   }
 
   /// 拉取服务端配置。老版本服务端没有 /api/config，失败就沿用默认块大小。
@@ -389,17 +506,23 @@ class MusicApi {
   }
 
   Future<String?> fetchLyric(String songId) async {
-    try {
-      final response = await http
-          .get(_uri('/api/lrc/$songId${_tokenQuery()}'))
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        return utf8.decode(response.bodyBytes, allowMalformed: true);
+    final path = '/api/lrc/$songId${_tokenQuery()}';
+    for (var attempt = 0; attempt < bases.length; attempt++) {
+      try {
+        final response = await http
+            .get(_uri(path))
+            .timeout(const Duration(seconds: 10));
+        if (response.statusCode == 200) {
+          return utf8.decode(response.bodyBytes, allowMalformed: true);
+        }
+        // 404 / 401 属于业务结果，换地址也一样，不必重试
+        return null;
+      } catch (_) {
+        if (bases.length < 2) return null;
+        _active = (_active + 1) % bases.length;
       }
-      return null;
-    } catch (_) {
-      return null;
     }
+    return null;
   }
 
   String _tokenQuery() {
@@ -407,7 +530,7 @@ class MusicApi {
     return '?token=${Uri.encodeQueryComponent(token!)}';
   }
 
-  String streamUrl(String songId) => '$baseUrl/api/stream/$songId${_tokenQuery()}';
+  String streamUrl(String songId) => '${base}/api/stream/$songId${_tokenQuery()}';
 
-  String coverUrl(String songId) => '$baseUrl/api/cover/$songId${_tokenQuery()}';
+  String coverUrl(String songId) => '${base}/api/cover/$songId${_tokenQuery()}';
 }

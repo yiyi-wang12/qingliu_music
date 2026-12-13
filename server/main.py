@@ -83,6 +83,12 @@ DEFAULT_SETTING = {
     "token_hours": 720,
     "scan_cache_seconds": 5,
     "chunk_size": 262144,
+    # 服务器专属密钥：首次运行随机生成，之后固定不变。
+    # 客户端第一次访问时把它（的指纹）取走存下来，以后用来判断
+    # 主地址 / 副地址（内网 + 内网穿透的公网）是不是同一台。
+    # 它与 token 签名用的 secret 分开：改 secret 强制全员重登，
+    # 服务器身份不受影响。
+    "server_key": "",
 }
 
 DEFAULT_USER = "admin"
@@ -291,9 +297,39 @@ def load_setting():
     if not data.get("secret"):
         data["secret"] = secrets.token_hex(32)
         changed = True
+    # 服务器专属密钥：只在第一次生成，之后永远不变。
+    # 客户端靠它的指纹认「是不是同一台服务器」，所以不能跟着 secret 走。
+    if not data.get("server_key"):
+        data["server_key"] = secrets.token_hex(16)
+        changed = True
     if changed or not os.path.exists(SETTING_FILE):
         _write_json(SETTING_FILE, data)
     return data
+
+
+_identity_cache = {}
+
+
+def server_identity(setting):
+    """服务器专属密钥的指纹，客户端拿它判断「是不是同一台服务器」。
+
+    密钥来自 setting.json 的 server_key（首次运行随机生成，之后不变），
+    和 token 签名用的 secret 完全分开：改 secret 只会让客户端重新登录，
+    服务器身份不变；想换身份才去改 server_key。
+
+    同一台机器不管从内网 IP、内网穿透的公网域名还是别的端口访问，
+    拿到的都是同一个指纹。只暴露密钥的 16 位摘要，不把密钥本身发出去。
+    """
+    key = str(setting.get("server_key") or "")
+    if not key:
+        return ""
+    cached = _identity_cache.get(key)
+    if cached is not None:
+        return cached
+    value = hashlib.sha256(
+        ("qingliu-server-key|" + key).encode("utf-8")).hexdigest()[:16]
+    _identity_cache[key] = value
+    return value
 
 
 def hash_password(password, salt=None, iterations=200000):
@@ -1233,7 +1269,7 @@ _STREAM_DONE = object()
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MusicServer/1.0"
+    server_version = "MusicServer/1.2.5"
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
 
@@ -1377,6 +1413,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({
                     "ok": True,
                     "server": self.setting.get("server_name", "音乐服务器"),
+                    "server_id": server_identity(self.setting),
                     "version": self.server_version,
                     "songs": len(self.library.refresh()),
                     "time": int(time.time()),
@@ -1514,6 +1551,7 @@ class Handler(BaseHTTPRequestHandler):
             "token": token,
             "username": username,
             "server": self.setting.get("server_name", "音乐服务器"),
+            "server_id": server_identity(self.setting),
             "songs": len(self.library.refresh()),
             "expires_in": int(self.setting.get("token_hours", 720)) * 3600,
         })
@@ -1541,6 +1579,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({
             "ok": True,
             "server": self.setting.get("server_name", "音乐服务器"),
+            "server_id": server_identity(self.setting),
             "chunk_size": self._chunk_size(),
         })
 

@@ -12,6 +12,7 @@ class LoginPage extends StatefulWidget {
 
 class _LoginPageState extends State<LoginPage> {
   late final TextEditingController _server;
+  late final TextEditingController _backup;
   late final TextEditingController _user;
   late final TextEditingController _pwd;
 
@@ -24,6 +25,7 @@ class _LoginPageState extends State<LoginPage> {
     super.initState();
     final app = context.read<AppState>();
     _server = TextEditingController(text: app.serverUrl);
+    _backup = TextEditingController(text: app.backupUrl);
     _user = TextEditingController(text: app.username);
     _pwd = TextEditingController(text: app.password);
     // 启动时自动登录失败（且没有可用的本地曲库）会把原因留在这里
@@ -33,6 +35,7 @@ class _LoginPageState extends State<LoginPage> {
   @override
   void dispose() {
     _server.dispose();
+    _backup.dispose();
     _user.dispose();
     _pwd.dispose();
     super.dispose();
@@ -48,6 +51,7 @@ class _LoginPageState extends State<LoginPage> {
     try {
       await context.read<AppState>().login(
             _server.text,
+            _backup.text,
             _user.text.trim(),
             _pwd.text,
           );
@@ -101,8 +105,19 @@ class _LoginPageState extends State<LoginPage> {
                     controller: _server,
                     keyboardType: TextInputType.url,
                     textInputAction: TextInputAction.next,
-                    decoration:
-                        _decoration('服务器地址', null, Icons.dns_outlined),
+                    decoration: _decoration(
+                        '主服务器地址（内网）', '192.168.1.10:8080', Icons.dns_outlined),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: _backup,
+                    keyboardType: TextInputType.url,
+                    textInputAction: TextInputAction.next,
+                    decoration: _decoration(
+                      '副服务器地址（公网，可留空）',
+                      '内网穿透地址，和主地址是同一台服务器',
+                      Icons.public_outlined,
+                    ),
                   ),
                   const SizedBox(height: 14),
                   TextField(

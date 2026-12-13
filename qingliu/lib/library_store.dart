@@ -19,6 +19,7 @@ class LibraryCache {
     required this.favorites,
     required this.playlists,
     required this.savedAt,
+    this.serverId = '',
   });
 
   final String serverUrl;
@@ -29,8 +30,13 @@ class LibraryCache {
   final List<Playlist> playlists;
   final int savedAt;
 
+  /// 服务器身份指纹。主 / 副两个地址指向同一台服务器时快照通用，
+  /// 靠它判断比靠地址字符串可靠。
+  final String serverId;
+
   Map<String, dynamic> toJson() => {
         'server_url': serverUrl,
+        'server_id': serverId,
         'username': username,
         'server_name': serverName,
         'saved_at': savedAt,
@@ -70,6 +76,7 @@ class LibraryCache {
     }
     return LibraryCache(
       serverUrl: asText(json['server_url']),
+      serverId: asText(json['server_id']),
       username: asText(json['username']),
       serverName: asText(json['server_name']),
       songs: songs,

@@ -6,21 +6,29 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'api.dart';
 import 'cache_service.dart';
 import 'library_store.dart';
+import 'listening_queue.dart';
 import 'listening_tracker.dart';
 import 'media_session.dart';
 import 'models.dart';
 import 'player_controller.dart';
 
 class AppState extends ChangeNotifier {
+  /// 应用版本，显示在设置页「关于」里，和 pubspec.yaml 的 version 保持一致。
+  static const String appVersion = '1.2.5';
+
   final PlayerController player = PlayerController();
   final CacheService cache = CacheService();
   final MediaSessionService media = MediaSessionService();
   final LibraryStore library = LibraryStore();
+  final ListeningQueue listeningQueue = ListeningQueue();
 
-  /// 听歌时长统计：跟着播放进度按 6 秒一个单位累计，攒批上报服务端。
+  /// 听歌时长统计：跟着播放进度按 6 秒一个单位累计。在线直接上报，
+  /// 离线先落盘排队，联网后一次补齐。
   late final ListeningTracker listening = ListeningTracker(
     player: player,
     apiOf: () => _onlineApi,
+    scopeOf: () => _listeningScope,
+    queue: listeningQueue,
   );
 
   late SharedPreferences _prefs;
@@ -35,6 +43,15 @@ class AppState extends ChangeNotifier {
   String? bootError;
 
   String serverUrl = '';
+
+  /// 副服务器地址（公网 / 内网穿透）。和主地址指向同一台服务器，
+  /// 只是访问路径不同，主地址连不上时自动切过去。留空表示不配。
+  String backupUrl = '';
+
+  /// 服务器专属密钥的指纹：首次访问时从服务端取回并记住，
+  /// 之后用它判断主 / 副地址是不是同一台服务器。
+  String serverId = '';
+
   String username = '';
   String password = '';
   String serverName = '音乐服务器';
@@ -102,6 +119,8 @@ class AppState extends ChangeNotifier {
   Future<void> bootstrap() async {
     _prefs = await SharedPreferences.getInstance();
     serverUrl = _prefs.getString('serverUrl') ?? '';
+    backupUrl = _prefs.getString('backupUrl') ?? '';
+    serverId = _prefs.getString('serverId') ?? '';
     username = _prefs.getString('username') ?? '';
     password = _prefs.getString('password') ?? '';
     serverName = _prefs.getString('serverName') ?? '音乐服务器';
@@ -137,6 +156,8 @@ class AppState extends ChangeNotifier {
     );
     await cache.init();
     await library.init();
+    // 离线攒下的听歌时长在登录前先读出来，登录成功后就能直接补报
+    await listeningQueue.init();
     // 先把上次的曲库铺上，联网成功后会被新数据覆盖
     final snapshot = await library.load();
     if (snapshot != null) _applySnapshot(snapshot);
@@ -148,7 +169,7 @@ class AppState extends ChangeNotifier {
     if (serverUrl.isNotEmpty && username.isNotEmpty && password.isNotEmpty) {
       try {
         // 启动时的自动登录别死等：连不上就早点切离线
-        await _doLogin(serverUrl, username, password,
+        await _doLogin(serverUrl, backupUrl, username, password,
             persist: false, timeout: const Duration(seconds: 6));
       } catch (e) {
         bootError = e.toString();
@@ -172,10 +193,9 @@ class AppState extends ChangeNotifier {
   }
 
   void _applySnapshot(LibraryCache snapshot) {
-    // 快照只对同一台服务器有意义
-    final saved = MusicApi.normalize(snapshot.serverUrl);
-    final current = MusicApi.normalize(serverUrl);
-    if (saved.isNotEmpty && current.isNotEmpty && saved != current) return;
+    // 快照只对同一台服务器有意义。主 / 副地址指向同一台时快照通用，
+    // 所以优先比身份指纹，老快照没有指纹再退回比地址。
+    if (!_isSameServerSnapshot(snapshot)) return;
     songs = snapshot.songs;
     _songIndex = {for (final song in songs) song.id: song};
     favoriteIds = List<String>.of(snapshot.favorites);
@@ -183,17 +203,31 @@ class AppState extends ChangeNotifier {
     if (snapshot.serverName.isNotEmpty) serverName = snapshot.serverName;
   }
 
+  bool _isSameServerSnapshot(LibraryCache snapshot) {
+    final savedId = snapshot.serverId;
+    if (savedId.isNotEmpty && serverId.isNotEmpty) return savedId == serverId;
+    final saved = MusicApi.normalize(snapshot.serverUrl);
+    if (saved.isEmpty) return true;
+    if (saved == MusicApi.normalize(serverUrl)) return true;
+    final backup = MusicApi.normalize(backupUrl);
+    return backup.isNotEmpty && saved == backup;
+  }
+
   /// 进离线模式。api 仍建一个（没有 token），只为让播放器有队列可用；
   /// 离线下的音源全部走本地缓存，不会真的请求它。
+  ///
+  /// 同时起一个重连定时器：网络回来了就自动重新登录、刷新曲库，
+  /// 并把离线攒下的听歌时长补报上去，不用用户手动拉刷新。
   void _enterOffline([String? reason]) {
     final base = MusicApi.normalize(serverUrl);
     if (base.isEmpty) return;
-    final client = MusicApi(base);
+    final client = MusicApi(base, backupUrl: MusicApi.normalize(backupUrl));
     api = client;
     player.api = client;
     player.offline = true;
     offline = true;
     lastError = reason ?? '未连接服务器';
+    _startRecovery();
     notifyListeners();
   }
 
@@ -201,6 +235,50 @@ class AppState extends ChangeNotifier {
     if (!offline) return;
     offline = false;
     player.offline = false;
+    _stopRecovery();
+    // 一联网就把离线期间攒的单位补报上去
+    unawaited(listening.syncPending());
+  }
+
+  // ---------------- 离线自动重连 ----------------
+
+  Timer? _recoverTimer;
+  bool _recovering = false;
+
+  /// 断网后每 20 秒试一次。地址变了（换 WiFi）也能自己回来。
+  void _startRecovery() {
+    if (_recoverTimer != null) return;
+    _recoverTimer = Timer.periodic(const Duration(seconds: 20), (_) {
+      unawaited(_tryRecover());
+    });
+  }
+
+  void _stopRecovery() {
+    _recoverTimer?.cancel();
+    _recoverTimer = null;
+  }
+
+  Future<void> _tryRecover() async {
+    if (!offline) {
+      _stopRecovery();
+      return;
+    }
+    // 没存账号密码就没法自动重登，等用户自己进登录页
+    if (_recovering || serverUrl.isEmpty || username.isEmpty || password.isEmpty) {
+      return;
+    }
+    _recovering = true;
+    try {
+      // 身份已经记下来了，重连不必再探活比对，省一轮超时
+      await _doLogin(serverUrl, backupUrl, username, password,
+          persist: false,
+          timeout: const Duration(seconds: 6),
+          verifyIdentity: false);
+    } catch (_) {
+      // 还是连不上，下一轮再试
+    } finally {
+      _recovering = false;
+    }
   }
 
   /// 快照写盘串成一条链，避免曲库与收藏两个请求同时回来时写坏同一个文件。
@@ -209,6 +287,7 @@ class AppState extends ChangeNotifier {
   void _saveSnapshot() {
     final snapshot = LibraryCache(
       serverUrl: serverUrl,
+      serverId: serverId,
       username: username,
       serverName: serverName,
       songs: List<Song>.of(songs),
@@ -219,8 +298,30 @@ class AppState extends ChangeNotifier {
     _snapshotChain = _snapshotChain.then((_) => library.save(snapshot));
   }
 
-  Future<void> login(String url, String user, String pass) async {
-    await _doLogin(url, user, pass, persist: true);
+  Future<void> login(String url, String backup, String user, String pass) async {
+    await _doLogin(url, backup, user, pass, persist: true);
+  }
+
+  /// 听歌时长的归属：`服务器身份|账号`。
+  ///
+  /// 老版本升级上来的数据没有身份指纹，退回用服务器地址兜底。
+  String? get _listeningScope {
+    if (username.isEmpty) return null;
+    if (serverId.isNotEmpty) return '$serverId|$username';
+    final base = MusicApi.normalize(serverUrl);
+    if (base.isEmpty) return null;
+    return '$base|$username';
+  }
+
+  /// 探活一个地址，拿到服务器身份指纹。连不上返回 null（不是错误，
+  /// 只说明这个地址现在用不了）。
+  Future<String?> _probe(String url, Duration timeout) async {
+    try {
+      final info = await MusicApi.probe(url, timeout: timeout);
+      return info.id;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 歌词解码版本。服务端改成按编码族判定之后，旧的本地歌词可能是按
@@ -234,22 +335,77 @@ class AppState extends ChangeNotifier {
     await _prefs.setInt('lyricCodecVersion', lyricCodecVersion);
   }
 
-  Future<void> _doLogin(String url, String user, String pass,
-      {bool persist = true, Duration timeout = const Duration(seconds: 12)}) async {
-    final base = MusicApi.normalize(url);
-    if (base.isEmpty) throw ApiException('请填写服务器地址');
-    final client = MusicApi(base);
+  Future<void> _doLogin(String url, String backup, String user, String pass,
+      {bool persist = true,
+      Duration timeout = const Duration(seconds: 12),
+      bool verifyIdentity = true}) async {
+    final primary = MusicApi.normalize(url);
+    if (primary.isEmpty) throw ApiException('请填写主服务器地址');
+    var secondary = MusicApi.normalize(backup);
+    if (secondary == primary) secondary = '';
+
+    String? primaryId;
+    String? secondaryId;
+    if (verifyIdentity) {
+      // 两个地址分别探活（并行，最多一轮超时），比对服务器专属密钥指纹。
+      // 这是「同一台服务器」的唯一判据：路径不同、端口不同、走内网穿透
+      // 都无所谓，密钥指纹一样才算同一台。
+      final probeTimeout = timeout < const Duration(seconds: 5)
+          ? timeout
+          : const Duration(seconds: 5);
+      final results = await Future.wait(<Future<String?>>[
+        _probe(primary, probeTimeout),
+        secondary.isEmpty
+            ? Future<String?>.value(null)
+            : _probe(secondary, probeTimeout),
+      ]);
+      primaryId = results[0];
+      secondaryId = results[1];
+
+      if (primaryId == null && secondaryId == null) {
+        throw ApiException('主服务器和副服务器都连不上，请检查地址与网络');
+      }
+      // 有一边没配 / 连不上就不拦；两边都能问且指纹不同才拒绝
+      if (primaryId != null &&
+          secondaryId != null &&
+          primaryId.isNotEmpty &&
+          secondaryId.isNotEmpty &&
+          primaryId != secondaryId) {
+        throw ApiException(
+            '这两个地址不是同一台服务器（密钥指纹不同），副服务器必须指向同一台机器');
+      }
+    }
+
+    final client = MusicApi(primary, backupUrl: secondary);
+    // 主地址探活失败就先走副地址，省掉一次必然失败的请求
+    if (primaryId == null && secondaryId != null) client.selectBase(secondary);
+
     final result = await client.login(user, pass, timeout: timeout);
     // 分块大小以服务端 setting.json 为准；老服务端没有这个接口就用默认值
     await client.loadConfig();
 
-    // 换了服务器，旧缓存里的同名 id 可能对应别的文件，直接丢掉
-    if (serverUrl.isNotEmpty && serverUrl != base) {
+    final identity = result.serverId.isNotEmpty
+        ? result.serverId
+        : (primaryId?.isNotEmpty == true
+            ? primaryId!
+            : (secondaryId ?? ''));
+
+    // 换了服务器，旧缓存里的同名 id 可能对应别的文件，直接丢掉。
+    // 主 / 副地址互换不算换服务器，靠身份指纹区分，别把缓存白清一次。
+    final previousId = serverId;
+    final previousPrimary = MusicApi.normalize(serverUrl);
+    final hadServer = previousId.isNotEmpty || previousPrimary.isNotEmpty;
+    final sameServer = previousId.isNotEmpty && identity.isNotEmpty
+        ? previousId == identity
+        : previousPrimary == primary;
+    if (hadServer && !sameServer) {
       await cache.clear();
     }
 
     api = client;
-    serverUrl = base;
+    serverUrl = primary;
+    backupUrl = secondary;
+    serverId = identity;
     username = user;
     password = pass;
     serverName = result.server;
@@ -257,9 +413,12 @@ class AppState extends ChangeNotifier {
     offline = false;
     player.offline = false;
     bootError = null;
+    _stopRecovery();
 
     if (persist) {
-      await _prefs.setString('serverUrl', base);
+      await _prefs.setString('serverUrl', primary);
+      await _prefs.setString('backupUrl', secondary);
+      await _prefs.setString('serverId', identity);
       await _prefs.setString('username', user);
       await _prefs.setString('password', pass);
       await _prefs.setString('serverName', result.server);
@@ -267,12 +426,15 @@ class AppState extends ChangeNotifier {
 
     notifyListeners();
     await loadAll();
+    // 离线期间攒下的听歌时长，登录成功后补齐
+    unawaited(listening.syncPending());
     // 上次没下完的手动缓存，登录拿到 api 后接着下
     unawaited(cache.resumeManual(client, songs));
   }
 
-  Future<void> updateAccount(String url, String user, String pass) async {
-    await _doLogin(url, user, pass, persist: true);
+  Future<void> updateAccount(
+      String url, String backup, String user, String pass) async {
+    await _doLogin(url, backup, user, pass, persist: true);
   }
 
   Future<void> loadAll() async {
@@ -317,18 +479,25 @@ class AppState extends ChangeNotifier {
   }
 
   /// 用着用着断网了：不弹窗，静默切离线，界面照旧显示已有列表。
+  /// 后面的自动重连会一直试着回来。
   void _markOffline(String reason) {
     if (offline) return;
     offline = true;
     player.offline = true;
     lastError = reason;
+    _startRecovery();
     notifyListeners();
   }
 
   /// 听歌时长排行榜：先把本地攒的单位报上去，数字才是最新的。
   Future<ListeningStats> fetchListening() async {
     final client = _onlineApi;
-    if (client == null) throw ApiException('当前离线，看不到听歌时长');
+    if (client == null) {
+      final pending = listening.pendingUnits;
+      throw ApiException(pending > 0
+          ? '当前离线，本地已记录 ${formatMinutes(pending * 6 / 60)} 分钟，联网后自动同步'
+          : '当前离线，看不到听歌时长');
+    }
     await listening.flush();
     return client.fetchListening();
   }
@@ -605,6 +774,7 @@ class AppState extends ChangeNotifier {
     await listening.flush();
     await player.stop();
     listening.reset();
+    _stopRecovery();
     // 停掉还没下完的缓存任务；半截文件和断点记录保留，下次登录接着下
     await cache.cancelAll();
     player.api = null;
@@ -616,11 +786,15 @@ class AppState extends ChangeNotifier {
     playlists = [];
     _songIndex = {};
     serverUrl = '';
+    backupUrl = '';
+    serverId = '';
     username = '';
     password = '';
     // 退出登录：曲库快照跟着作废，下次换账号不会看到上一台的列表
     await library.clear();
     await _prefs.remove('serverUrl');
+    await _prefs.remove('backupUrl');
+    await _prefs.remove('serverId');
     await _prefs.remove('username');
     await _prefs.remove('password');
     notifyListeners();
@@ -628,6 +802,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _stopRecovery();
     listening.dispose();
     player.dispose();
     cache.dispose();

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:just_audio/just_audio.dart';
 
 import 'api.dart';
+import 'listening_queue.dart';
 import 'models.dart';
 import 'player_controller.dart';
 
@@ -14,8 +15,20 @@ import 'player_controller.dart';
 ///
 /// 用位置流而不是定时器：暂停、后台播放、拖动进度都能分辨出来，
 /// 拖进度造成的跳变（位置突然前跳）不计入时长。
+///
+/// 单位先写进 [ListeningQueue]（落盘），再尝试上报：
+///   - 在线：写盘后立刻上报，成功就把这条删掉；
+///   - 离线：只写盘。进程被杀、切歌、断网都不丢，联网后由
+///     [AppState] 的自动重连触发 [syncPending] 一次补齐。
+///
+/// 之前是纯内存攒批，离线时直接丢弃，所以断网听一晚上等于白听。
 class ListeningTracker {
-  ListeningTracker({required this.player, required this.apiOf});
+  ListeningTracker({
+    required this.player,
+    required this.apiOf,
+    required this.scopeOf,
+    required this.queue,
+  });
 
   /// 服务端一个单位对应的秒数。
   static const int unitSeconds = 6;
@@ -23,15 +36,18 @@ class ListeningTracker {
   /// 攒够几个单位上报一次（5 单位 = 30 秒），避免每 6 秒打一次请求。
   static const int flushUnits = 5;
 
-  /// 上报失败时最多往回攒多少单位（600 单位 = 1 小时）。
-  /// 离线一整天的数据不该全塞在内存里。
-  static const int maxPendingUnits = 600;
-
   /// 位置一次前进超过这个值就当成拖动进度，不计时长。
   static const int _maxStepMs = 5000;
 
   final PlayerController player;
+
+  /// 在线可写的客户端；离线时为 null，此时只落盘不上报。
   final MusicApi? Function() apiOf;
+
+  /// 当前归属（`服务器身份|账号`）。未登录时为 null。
+  final String? Function() scopeOf;
+
+  final ListeningQueue queue;
 
   StreamSubscription<Duration>? _posSub;
   StreamSubscription<PlayerState>? _stateSub;
@@ -47,6 +63,13 @@ class ListeningTracker {
 
   bool get started => _posSub != null;
 
+  /// 当前账号还没报上去的单位数（排行榜页拿来显示）。
+  int get pendingUnits {
+    final scope = scopeOf();
+    if (scope == null) return 0;
+    return queue.pendingUnitsOf(scope) + _pending;
+  }
+
   void start() {
     if (started) return;
     _posSub = player.positionStream.listen(_onPosition);
@@ -59,7 +82,23 @@ class ListeningTracker {
     return _chain;
   }
 
-  /// 清空计时状态（退出登录用）。
+  /// 联网后把队列里攒下的单位一次补齐。
+  ///
+  /// 由登录成功 / 网络恢复时调用。失败（还是连不上）就原样留着，
+  /// 下次再试，不会丢数据。
+  Future<void> syncPending() {
+    _append(_drain);
+    return _chain;
+  }
+
+  /// 把任务接到串行链上。链上一次异常不能把后面的任务全废掉，
+  /// 所以每一步都兜住错误。
+  void _append(Future<void> Function() job) {
+    _chain = _chain.then((_) => job()).catchError((Object _) {});
+  }
+
+  /// 清空计时状态（退出登录用）。落盘队列不动：那是这个账号的账，
+  /// 下次登录同一台服务器还要补报。
   void reset() {
     _pending = 0;
     _accMs = 0;
@@ -127,30 +166,52 @@ class ListeningTracker {
   void _enqueue() {
     final units = _pending;
     final song = _song;
-    final client = apiOf();
-    // 没有服务端可写（离线 / 未登录）就把这批丢掉：留着会在切歌时
+    if (units <= 0) {
+      _pending = 0;
+      return;
+    }
+    // 没有归属（未登录）只能丢掉：没法记账，留着会在切歌时
     // 被记到下一首头上，串账比少记更难查。
-    if (units <= 0 || song == null || client == null) {
+    final scope = scopeOf();
+    if (song == null || scope == null) {
       _pending = 0;
       return;
     }
     _pending = 0;
-    _chain = _chain.then((_) async {
+    _append(() async {
+      await queue.add(
+        scope: scope,
+        songId: song.id,
+        units: units,
+        name: song.name,
+        artist: song.artist,
+      );
+      await _drain();
+    });
+  }
+
+  /// 把当前归属下所有待同步条目按顺序报上去。
+  ///
+  /// 一条失败就停下（多半还是没网），已成功的已经从队列里扣掉了，
+  /// 下次从断点接着报，不会重复计数。
+  Future<void> _drain() async {
+    final client = apiOf();
+    final scope = scopeOf();
+    if (client == null || scope == null) return;
+    for (final entry in queue.entriesOf(scope)) {
+      final units = entry.units;
+      if (units <= 0) continue;
       try {
         await client.reportListening(
-          song.id,
+          entry.songId,
           units: units,
-          name: song.name,
-          artist: song.artist,
+          name: entry.name,
+          artist: entry.artist,
         );
       } catch (_) {
-        // 网络抖一下就补回去，下次连同新单位一起报；攒太多就丢掉一部分。
-        // 已经切歌的话不能再补——这批单位会记到下一首头上。
-        if (_songId == song.id) {
-          _pending += units;
-          if (_pending > maxPendingUnits) _pending = maxPendingUnits;
-        }
+        return;
       }
-    });
+      await queue.consume(entry, units);
+    }
   }
 }

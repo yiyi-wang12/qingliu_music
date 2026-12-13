@@ -18,6 +18,7 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _server;
+  late final TextEditingController _backup;
   late final TextEditingController _user;
   late final TextEditingController _pwd;
 
@@ -30,6 +31,7 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     final app = context.read<AppState>();
     _server = TextEditingController(text: app.serverUrl);
+    _backup = TextEditingController(text: app.backupUrl);
     _user = TextEditingController(text: app.username);
     _pwd = TextEditingController(text: app.password);
   }
@@ -37,6 +39,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     _server.dispose();
+    _backup.dispose();
     _user.dispose();
     _pwd.dispose();
     super.dispose();
@@ -52,6 +55,7 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       await context.read<AppState>().updateAccount(
             _server.text,
+            _backup.text,
             _user.text.trim(),
             _pwd.text,
           );
@@ -123,8 +127,18 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _server,
                   keyboardType: TextInputType.url,
                   decoration: const InputDecoration(
-                    labelText: '服务器地址',
+                    labelText: '主服务器地址（内网）',
                     hintText: '192.168.1.10:8080',
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _backup,
+                  keyboardType: TextInputType.url,
+                  decoration: const InputDecoration(
+                    labelText: '副服务器地址（公网，可留空）',
+                    hintText: '内网穿透地址，和主地址须是同一台服务器',
                     isDense: true,
                   ),
                 ),
@@ -371,8 +385,12 @@ class _SettingsPageState extends State<SettingsPage> {
             child: Column(
               children: [
                 _infoRow('服务器名称', app.serverName),
+                _infoRow('当前线路', _lineLabel(app)),
+                _infoRow('服务器身份',
+                    app.serverId.isEmpty ? '—' : app.serverId),
                 _infoRow('已登录账号', app.username),
                 _infoRow('曲库数量', '${app.songs.length} 首'),
+                _infoRow('版本', AppState.appVersion),
                 _infoRow('作者', 'yiyi-wang12'),
               ],
             ),
@@ -475,6 +493,15 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ),
     );
+  }
+
+  /// 当前用的是哪条线路：主地址（内网）/ 副地址（公网）/ 离线。
+  String _lineLabel(AppState app) {
+    if (app.offline) return '离线（等网络恢复）';
+    final client = app.api;
+    if (client == null) return '未连接';
+    if (app.backupUrl.isEmpty) return '主服务器（内网）';
+    return client.usingBackup ? '副服务器（公网）' : '主服务器（内网）';
   }
 
   Widget _infoRow(String label, String value) {

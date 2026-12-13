@@ -24,6 +24,7 @@ __pycache__/
 *.apk
 *.aab
 qingliu/build/
+qingliu/android/build/
 qingliu/.dart_tool/
 qingliu/.flutter-plugins-dependencies
 qingliu/android/.gradle/

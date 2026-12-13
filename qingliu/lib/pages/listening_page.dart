@@ -81,7 +81,7 @@ class _ListeningPageState extends State<ListeningPage> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
               children: [
-                _totalCard(stats, theme),
+                _totalCard(stats, theme, app),
                 const SizedBox(height: 14),
                 if (_loading)
                   const Padding(
@@ -107,8 +107,12 @@ class _ListeningPageState extends State<ListeningPage> {
   }
 
   /// 总时长卡片，放在榜单最上面。
-  Widget _totalCard(ListeningStats? stats, ThemeData theme) {
+  ///
+  /// 离线时另起一行说明本地攒了多少还没报上去——那些数字还没进排行榜，
+  /// 但确实听了，得让用户看得见。
+  Widget _totalCard(ListeningStats? stats, ThemeData theme, AppState app) {
     final minutes = stats?.totalMinutes ?? 0;
+    final pending = app.listening.pendingUnits;
     return GlassCard(
       radius: 20,
       padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
@@ -146,6 +150,18 @@ class _ListeningPageState extends State<ListeningPage> {
               ),
             ],
           ),
+          if (pending > 0) ...[
+            const SizedBox(height: 8),
+            Text(
+              app.offline
+                  ? '本地已记录 ${formatMinutes(pending * 6 / 60)} 分钟，联网后自动同步'
+                  : '还有 ${formatMinutes(pending * 6 / 60)} 分钟待同步',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ],
         ],
       ),
     );
