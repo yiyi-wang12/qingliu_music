@@ -1,5 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:qingyunmusic/models.dart';
+import 'package:qingliumusic/models.dart';
 
 void main() {
   test('parseLrc 解析时间标签并应用 offset', () {

@@ -1,4 +1,4 @@
-package com.yiyiwang12.qingyunmusic
+package com.yiyiwang12.qingliumusic
 
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity

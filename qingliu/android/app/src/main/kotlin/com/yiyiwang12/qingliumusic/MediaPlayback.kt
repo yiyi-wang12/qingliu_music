@@ -1,4 +1,4 @@
-package com.yiyiwang12.qingyunmusic
+package com.yiyiwang12.qingliumusic
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -36,9 +36,9 @@ object MediaPlayback {
     private const val CHANNEL_ID = "qingliu_playback"
     const val NOTIFICATION_ID = 1101
 
-    private const val EXTRA_PREVIOUS = "com.yiyiwang12.qingyunmusic.action.PREVIOUS"
-    private const val EXTRA_TOGGLE = "com.yiyiwang12.qingyunmusic.action.TOGGLE"
-    private const val EXTRA_NEXT = "com.yiyiwang12.qingyunmusic.action.NEXT"
+    private const val EXTRA_PREVIOUS = "com.yiyiwang12.qingliumusic.action.PREVIOUS"
+    private const val EXTRA_TOGGLE = "com.yiyiwang12.qingliumusic.action.TOGGLE"
+    private const val EXTRA_NEXT = "com.yiyiwang12.qingliumusic.action.NEXT"
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()

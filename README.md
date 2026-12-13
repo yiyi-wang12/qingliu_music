@@ -7,7 +7,7 @@
 - 作者：**yiyi-wang12**
 - 许可证：**GPL-3.0**（见 [LICENSE](LICENSE)）
 - 服务端：`server/`（Python 3.8+）
-- 客户端：`qingliu/`（Flutter，包名 `com.yiyiwang12.qingyunmusic`）
+- 客户端：`qingliu/`（Flutter，包名 `com.yiyiwang12.qingliumusic`）
 
 > 本软件仅提供本地音乐文件的播放能力，**不提供、不内置、不分发任何音乐及歌词内容**。仓库只包含代码，不含音乐、歌词、封面文件和构建产物；`server/music`、`server/lrc`、`server/images` 需自行放文件，APK 走 Releases 发布，不提交进仓库。
 
@@ -282,7 +282,7 @@ qingliu/lib/
   pages/                  login / shell / home / mine / song_list / player / settings / cache
   widgets/                cover_art / song_tile / mini_player / play_action / liquid_glass / selection
 
-qingliu/android/app/src/main/kotlin/com/yiyiwang12/qingyunmusic/
+qingliu/android/app/src/main/kotlin/com/yiyiwang12/qingliumusic/
   MainActivity.kt         注册 qingliu/media 通道
   MediaPlayback.kt        MediaSession、MediaStyle 通知、封面、按钮事件
   MediaPlaybackService.kt 播放期间的前台服务

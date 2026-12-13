@@ -1,4 +1,4 @@
-package com.yiyiwang12.qingyunmusic
+package com.yiyiwang12.qingliumusic
 
 import android.app.Service
 import android.content.Context
@@ -12,8 +12,8 @@ import android.os.IBinder
  */
 class MediaPlaybackService : Service() {
     companion object {
-        private const val ACTION_DETACH = "com.yiyiwang12.qingyunmusic.action.DETACH"
-        private const val ACTION_STOP = "com.yiyiwang12.qingyunmusic.action.STOP_SERVICE"
+        private const val ACTION_DETACH = "com.yiyiwang12.qingliumusic.action.DETACH"
+        private const val ACTION_STOP = "com.yiyiwang12.qingliumusic.action.STOP_SERVICE"
 
         fun start(ctx: Context) {
             try {
